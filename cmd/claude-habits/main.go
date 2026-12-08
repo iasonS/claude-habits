@@ -14,23 +14,29 @@ import (
 	"time"
 
 	"github.com/iasonS/claude-habits/internal/habits"
+	"github.com/iasonS/claude-habits/internal/rules"
 	"github.com/iasonS/claude-habits/internal/transcript"
 )
 
-const usageText = `Usage: claude-habits [report|sequences|allowlist] [flags]
+const usageText = `Usage: claude-habits [report|sequences|allowlist|adoption|hook] [flags]
 
   report     the most frequent command shapes (the default)
   sequences  shapes that often run one right after the other
   allowlist  frequent read-only shapes as Claude Code permission rules
+  adoption   per tool in the rules file: how often it ran, and how often the raw commands it
+             replaces still ran
+  hook       a Claude Code PreToolUse hook for Bash: blocks or adds a hint to raw commands that
+             a rule names
 
 Flags:
 `
 
-var commands = map[string]bool{"report": true, "sequences": true, "allowlist": true}
+var commands = map[string]bool{"report": true, "sequences": true, "allowlist": true, "adoption": true, "hook": true}
 
 type options struct {
 	command string
 	dir     string
+	rules   string
 	project string
 	since   time.Duration
 	top     int
@@ -39,16 +45,25 @@ type options struct {
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "claude-habits:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, in io.Reader, out io.Writer) error {
 	opts, err := parseArgs(args)
 	if err != nil {
 		return err
+	}
+	if opts.command == "hook" {
+		return runHook(opts.rules, in, out)
+	}
+	var toolRules []rules.Rule
+	if opts.command == "adoption" {
+		if toolRules, err = loadRequired(opts.rules); err != nil {
+			return err
+		}
 	}
 
 	filter := transcript.Filter{Project: opts.project}
@@ -69,6 +84,8 @@ func run(args []string, out io.Writer) error {
 		return printPairs(out, first(habits.Sequences(shaped), opts.top), opts.json)
 	case "allowlist":
 		return printAllowlist(out, first(habits.ReadOnly(habits.Top(shaped)), opts.top), opts.json)
+	case "adoption":
+		return printAdoption(out, rules.Adoption(toolRules, calls), opts.json)
 	default:
 		return printCounts(out, first(habits.Top(shaped), opts.top), opts.json)
 	}
@@ -80,6 +97,7 @@ func parseArgs(args []string) (options, error) {
 	home, _ := os.UserHomeDir()
 	flags := flag.NewFlagSet("claude-habits", flag.ExitOnError)
 	flags.StringVar(&opts.dir, "dir", filepath.Join(home, ".claude", "projects"), "directory with the Claude Code transcripts")
+	flags.StringVar(&opts.rules, "rules", filepath.Join(home, ".config", "claude-habits", "rules.json"), "file with the rules for adoption and hook")
 	flags.StringVar(&opts.project, "project", "", "only commands run in a directory whose path contains this text")
 	since := flags.String("since", "", "only calls from this recent period, such as 30d or 12h")
 	flags.IntVar(&opts.top, "top", 25, "number of rows to print, 0 for all")
@@ -99,7 +117,7 @@ func parseArgs(args []string) (options, error) {
 		return opts, fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 	if !commands[opts.command] {
-		return opts, fmt.Errorf("unknown command %q; want report, sequences or allowlist", opts.command)
+		return opts, fmt.Errorf("unknown command %q; want report, sequences, allowlist, adoption or hook", opts.command)
 	}
 
 	var err error
@@ -190,6 +208,66 @@ func printAllowlist(out io.Writer, counts []habits.Count, asJSON bool) error {
 		fmt.Fprintf(out, "%7d %8d  %s\n", c.Count, c.Sessions, habits.Rule(c.Shape))
 	}
 	return nil
+}
+
+func printAdoption(out io.Writer, usages []rules.Usage, asJSON bool) error {
+	if asJSON {
+		return writeJSON(out, usages)
+	}
+	fmt.Fprintf(out, "%-14s %-10s %-10s %5s %6s %5s %6s\n", "TOOL", "FIRST USE", "LAST USE", "DAYS", "CALLS", "RAW", "RAW-OK")
+	for _, u := range usages {
+		fmt.Fprintf(out, "%-14s %-10s %-10s %5d %6d %5d %6d\n", u.Tool, date(u.First), date(u.Last), u.Days, u.Calls, u.Raw, u.RawOK)
+	}
+	fmt.Fprintln(out, "\nRAW counts the calls that ran what the tool replaces, since its first use (in the whole period when it never ran).")
+	return nil
+}
+
+func date(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format(time.DateOnly)
+}
+
+// runHook answers one PreToolUse event in Claude Code's hook format: a block for the first
+// blocking rule that matches the command, otherwise the hints of the rules that match.
+func runHook(rulesPath string, in io.Reader, out io.Writer) error {
+	toolRules, err := rules.Load(rulesPath)
+	if err != nil {
+		return err
+	}
+	var event struct {
+		ToolInput struct {
+			Command string `json:"command"`
+		} `json:"tool_input"`
+	}
+	if err := json.NewDecoder(in).Decode(&event); err != nil {
+		return fmt.Errorf("reading the hook event: %w", err)
+	}
+	verdict := rules.Check(toolRules, event.ToolInput.Command)
+	if verdict.Block != "" {
+		return writeHookOutput(out, map[string]any{"permissionDecision": "deny", "permissionDecisionReason": verdict.Block})
+	}
+	if len(verdict.Hints) > 0 {
+		return writeHookOutput(out, map[string]any{"additionalContext": strings.Join(verdict.Hints, "\n")})
+	}
+	return nil
+}
+
+func writeHookOutput(out io.Writer, fields map[string]any) error {
+	fields["hookEventName"] = "PreToolUse"
+	return json.NewEncoder(out).Encode(map[string]any{"hookSpecificOutput": fields})
+}
+
+func loadRequired(path string) ([]rules.Rule, error) {
+	toolRules, err := rules.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(toolRules) == 0 {
+		return nil, fmt.Errorf("no rules in %s; the README shows the format", path)
+	}
+	return toolRules, nil
 }
 
 func writeJSON(out io.Writer, value any) error {
